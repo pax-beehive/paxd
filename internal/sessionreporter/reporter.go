@@ -17,7 +17,7 @@ const (
 	defaultInterval      = 30 * time.Second
 	defaultScanTimeout   = 5 * time.Second
 	defaultReportTimeout = 5 * time.Second
-	defaultBatchSize     = 100
+	defaultBatchSize     = 20
 )
 
 type RuntimeSource interface {

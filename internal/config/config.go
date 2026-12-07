@@ -124,7 +124,7 @@ func DefaultConfig() Config {
 			StatusInterval:               10 * time.Second,
 			ReconcileInterval:            15 * time.Second,
 			PollInterval:                 5 * time.Second,
-			SessionBatchSize:             100,
+			SessionBatchSize:             20,
 			LogLevel:                     "info",
 			LogFile:                      filepath.Join(home, ".paxd", "logs", "paxd.log"),
 			LogMaxSizeMB:                 20,

@@ -84,7 +84,7 @@ func TestRunOnceScansObservedRuntimeAndReportsSessions(t *testing.T) {
 	assert.Equal(t, []string{"codex", "--acp"}, scanner.calls[0].Command)
 	assert.Equal(t, "/workspace/paxd", scanner.calls[0].WorkingDir)
 	assert.Equal(t, map[string]string{"PAX_ENV": "test"}, scanner.calls[0].Env)
-	assert.Equal(t, defaultBatchSize, scanner.calls[0].Limit)
+	assert.Equal(t, 20, scanner.calls[0].Limit)
 	require.Len(t, reporter.calls, 1)
 	assert.Equal(t, "remote_1", reporter.calls[0].target.RemoteID)
 	assert.Equal(t, "https://manager.example.com", reporter.calls[0].target.CloudAPIURL)
