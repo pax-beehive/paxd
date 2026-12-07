@@ -19,6 +19,30 @@ func TestLoadDefaultsCloudAPIURL(t *testing.T) {
 	assert.Equal(t, DefaultCloudAPIURL, cfg.Cloud.URL)
 }
 
+func TestSessionReportBatchSizeDefaultAndOverrides(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		yaml string
+		env  string
+		want int
+	}{
+		{name: "default", want: 20},
+		{name: "configuration override", yaml: "daemon:\n  session_batch_size: 7\n", want: 7},
+		{name: "environment override", env: "9", want: 9},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("PAX_SESSION_REPORT_BATCH_SIZE", test.env)
+			path := filepath.Join(t.TempDir(), "paxd.yaml")
+			if test.yaml != "" {
+				require.NoError(t, os.WriteFile(path, []byte(test.yaml), 0o600))
+			}
+			cfg, err := Load(path)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, cfg.Daemon.SessionBatchSize)
+		})
+	}
+}
+
 func TestLoadDetectsMachineNameAndPreservesOverride(t *testing.T) {
 	t.Run("default", func(t *testing.T) {
 		cfg, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
