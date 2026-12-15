@@ -26,6 +26,43 @@ not update either consumer's embedded dependency.
   the queue, advance cursors, ACK new input, delete rows, or replay old permission
   responses automatically. Operators must inspect delivery state first.
 
+## Permission reply delivery
+
+The daemon ACP pool gives each worker permission request a fresh JSON-RPC
+string ID (`paxd.approval.` followed by 128 random bits in hexadecimal).
+The runtime snapshot carries that same ID. Manager echoes it in the reply.
+The router restores the worker's original numeric or string ID only for the
+matching native session, live request and process epoch. This mapping lives
+with the pool across tunnel reconnects. A new daemon cannot reuse a previous
+worker's grant. A change to the displayed turn alone does not end an
+outstanding background request.
+
+The transport receipt cursor tracks durable input. The applied cursor tracks
+local consumption. Neither cursor proves that the worker executed an action.
+The pool serializes competing replies and cancellation per request and checks
+eligibility again at the slot writer. It submits each frame and its newline
+together. A zero-byte error leaves the request pending for ordered retry. A
+partial frame retires the writer. A possible write is never blindly retried.
+
+For scoped replies, the tunnel records an undeliverable frame's disposition
+in the inbound journal metadata before returning success to reliablemq. A
+failed metadata write leaves the frame eligible for retry. Inspect the
+original payload together with these locally assigned fields.
+
+- `paxd_approval_first_failure=worker_write_failed` preserves a failed handoff
+  even when the next attempt succeeds.
+- `paxd_approval_disposition` distinguishes `already_forwarded`, `cancelled`,
+  `worker_retired`, `request_replaced`, `turn_mismatch`, `session_mismatch`,
+  `write_uncertain` and `no_live_request`. An unmatched turn or session
+  leaves the intended request available for a correct reply.
+- Recent closure reasons live in a bounded cache. After restart or eviction,
+  `no_live_request` means the original recipient is unavailable. Its prior
+  outcome remains unknown. Worker stdin offers no execution receipt.
+
+This behavior applies to newly issued scoped IDs. Legacy uncorrelated
+responses still surface errors. Existing inconsistent histories require
+separate review. The change does not migrate any journal rows or cursors.
+
 ## Regression coverage
 
 The runtime and forwarder tests exercise real SQLite through the production
@@ -33,6 +70,12 @@ store factory, a 1,010-frame failed backlog, restart and ordered retry,
 out-of-order input, native-binding write failure, request/response ID collision,
 websocket reconnect, full worker pipes, child cleanup, and inconsistent history.
 The unsafe behaviors were reproduced with the previous shared dependency.
+
+The permission delivery tests cover duplicate sequences, new sequences with
+the same reply, worker replacement, cancellation, daemon restart, failure
+while recording an applied frame, encrypted commands and partial pipe writes.
+Run them locally with `GOWORK=off go test -race ./internal/runtime -run
+'Test(PermissionDelivery|ApprovalDeliverySQLite|ACPSlotSend)'`.
 
 The Manager repository additionally has an opt-in test,
 `TestActualPaxdReplayAcrossReconnectIntegration`, that runs the actual compiled

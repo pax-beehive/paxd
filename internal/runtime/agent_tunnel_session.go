@@ -38,6 +38,7 @@ type AgentTunnelSessionDeps struct {
 	E2EERootKeyProvider   e2ee.RootKeyProvider
 	E2EECommandStore      E2EECommandStore
 	ACPSessionBindings    ACPSessionBindingStore
+	ApprovalJournal       ApprovalJournal
 }
 
 type E2EECommandStore interface {
@@ -397,7 +398,7 @@ func (s *AgentTunnelSession) runWithACPPool(
 			if err != nil {
 				return "", err
 			}
-			return nativeSessionID, pool.HandleManagerFrameForSession(ctx, nativeSessionID, rewritten)
+			return nativeSessionID, s.deliverPoolFrame(ctx, pool, frame, nativeSessionID, rewritten)
 		}); handled || err != nil {
 			return err
 		}
@@ -414,7 +415,7 @@ func (s *AgentTunnelSession) runWithACPPool(
 		if err != nil {
 			return err
 		}
-		return pool.HandleManagerFrameForSession(withACPTurnID(ctx, frame.Metadata["turn_id"]), nativeSessionID, rewritten)
+		return s.deliverPoolFrame(withACPTurnID(ctx, frame.Metadata["turn_id"]), pool, frame, nativeSessionID, rewritten)
 	}))
 	bridge = s.poolE2EEBridge(pool, engine)
 	pool.AttachOutputSink(ACPRouterOutputSinkFunc(func(ctx context.Context, nativeSessionID string, payload []byte) error {
@@ -676,6 +677,10 @@ func (s *AgentTunnelSession) copyWSToStdin(ctx context.Context, conn WebSocketCo
 		if env.QueueID != s.spec.TransportQueueID {
 			return fmt.Errorf("unexpected reliablemq queue_id %q", env.QueueID)
 		}
+		// Only local dispatch can attest to delivery. A replay loaded from
+		// the journal retains its evidence, even on a duplicate wire frame.
+		delete(env.Metadata, approvalDisposition)
+		delete(env.Metadata, approvalFirstFailure)
 		if err := engine.Receive(ctx, env); err != nil {
 			return err
 		}

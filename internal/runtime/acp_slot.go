@@ -5,12 +5,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"sync"
 	"time"
 )
+
+// A failed stream write may have passed bytes to the worker. Retrying the
+// frame can then repeat an operation the worker has already received.
+var errACPWriteUncertain = errors.New("ACP worker write outcome is uncertain")
 
 type ACPSlotPhase string
 
@@ -104,6 +109,7 @@ type ACPSlot struct {
 	stderr               *stderrTail
 	runtimeVersionProber CodexRuntimeVersionProber
 
+	writeMu         sync.Mutex
 	mu              sync.Mutex
 	proc            LocalACPProcess
 	phase           ACPSlotPhase
@@ -171,6 +177,10 @@ func (s *ACPSlot) Start(ctx context.Context) error {
 		return err
 	}
 	s.mu.Lock()
+	if s.phase != ACPSlotPhaseStarting {
+		s.mu.Unlock()
+		return fmt.Errorf("acp slot %s stopped during initialization", s.spec.SlotID)
+	}
 	s.phase = ACPSlotPhaseReady
 	s.mu.Unlock()
 	report := s.capabilityReport()
@@ -234,6 +244,17 @@ func (s *ACPSlot) Done() <-chan struct{} {
 }
 
 func (s *ACPSlot) Send(ctx context.Context, payload []byte) error {
+	return s.sendChecked(ctx, payload, nil)
+}
+
+// Revalidate a queued permission after waiting behind any other stdin writes.
+func (s *ACPSlot) sendChecked(ctx context.Context, payload []byte, beforeWrite func() error) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	proc := s.proc
 	ready := s.phase == ACPSlotPhaseReady || s.phase == ACPSlotPhaseStarting
@@ -241,19 +262,53 @@ func (s *ACPSlot) Send(ctx context.Context, payload []byte) error {
 	if proc == nil || !ready {
 		return fmt.Errorf("acp slot %s is not accepting input", s.spec.SlotID)
 	}
-	return writeACPStdin(proc.Stdin(), payload)
+	frame := payload
+	if len(frame) == 0 || frame[len(frame)-1] != '\n' {
+		frame = make([]byte, len(payload)+1)
+		copy(frame, payload)
+		frame[len(payload)] = '\n'
+	}
+	if beforeWrite != nil {
+		if err := beforeWrite(); err != nil {
+			return err
+		}
+	}
+	written, err := proc.Stdin().Write(frame)
+	if written == len(frame) && err == nil {
+		return nil
+	}
+	if err == nil {
+		err = io.ErrShortWrite
+	}
+	if written == 0 {
+		return err
+	}
+	if written != len(frame) {
+		// Do not put another frame after the incomplete one. Fence the slot
+		// before releasing the writer; let its process shutdown run separately.
+		s.stopAcceptingInput()
+		go s.terminateProcess(context.Background(), proc)
+	}
+	return fmt.Errorf("%w: wrote %d of %d bytes: %w", errACPWriteUncertain, written, len(frame), err)
 }
 
 func (s *ACPSlot) Terminate(ctx context.Context) {
-	s.stopOnce.Do(func() {
-		s.mu.Lock()
-		proc := s.proc
+	s.terminateProcess(ctx, s.stopAcceptingInput())
+}
+
+func (s *ACPSlot) stopAcceptingInput() LocalACPProcess {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.phase == ACPSlotPhaseReady || s.phase == ACPSlotPhaseStarting {
 		s.phase = ACPSlotPhaseDraining
-		s.mu.Unlock()
-		if proc != nil {
-			_ = proc.Terminate(ctx)
-		}
-	})
+	}
+	return s.proc
+}
+
+func (s *ACPSlot) terminateProcess(ctx context.Context, proc LocalACPProcess) {
+	if proc != nil {
+		s.stopOnce.Do(func() { _ = proc.Terminate(ctx) })
+	}
 }
 
 func (s *ACPSlot) initialize(ctx context.Context) error {
