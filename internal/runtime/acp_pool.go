@@ -171,6 +171,7 @@ func NewACPPool(connectionID string, routeStore ACPRouteStore) *ACPPool {
 		}
 		return sink.EmitManagerFrame(ctx, nativeSessionID, payload)
 	})))
+	pool.router.scopeApprovalIDs = true
 	return pool
 }
 

@@ -173,6 +173,7 @@ func (s *runtimeSupervisors) Configure(store *daemonstore.Store, service control
 		Headers:               headers,
 		Dialer:                dialer,
 		ACPPoolRegistry:       acpPoolRegistry,
+		ApprovalJournal:       transportStore,
 		ReliableEngineFactory: engineFactory,
 		E2EERootKey:           append([]byte(nil), s.e2eeRootKey...),
 		E2EERootKeyProvider:   s.e2eeRootKeyProvider,

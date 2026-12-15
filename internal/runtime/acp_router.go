@@ -93,7 +93,10 @@ type ACPRouter struct {
 	pendingPrompts      map[string]pendingPrompt
 	completedPrompts    map[string]pendingPrompt
 	completedPromptKeys []string
-	pendingWorkerReqs   map[string]pendingWorkerRequest
+	pendingWorkerReqs   map[string]*pendingWorkerRequest
+	scopeApprovalIDs    bool
+	closedApprovals     map[string]string
+	closedApprovalKeys  []string
 	activeSlotPrompts   map[string]string
 	activeSessionTurns  map[string]string
 	backgroundTurns     map[string]backgroundTurn
@@ -158,6 +161,9 @@ type pendingPrompt struct {
 }
 
 type pendingWorkerRequest struct {
+	deliveryMu      sync.Mutex
+	writing         bool // Protected by the router mutex.
+	workerID        json.RawMessage
 	requestID       json.RawMessage
 	slotID          string
 	processEpoch    string
@@ -183,7 +189,7 @@ func NewACPRouter(connectionID string, store ACPRouteStore, opts ...ACPRouterOpt
 		slots:              make(map[string]ACPRouterSlot),
 		pendingNew:         make(map[string]pendingNewSession),
 		pendingPrompts:     make(map[string]pendingPrompt),
-		pendingWorkerReqs:  make(map[string]pendingWorkerRequest),
+		pendingWorkerReqs:  make(map[string]*pendingWorkerRequest),
 		activeSlotPrompts:  make(map[string]string),
 		activeSessionTurns: make(map[string]string),
 		backgroundTurns:    make(map[string]backgroundTurn),
@@ -216,6 +222,9 @@ func (r *ACPRouter) UpsertSlot(slot ACPRouterSlot) {
 	if drain := r.drainingSlots[slot.SlotID()]; drain != nil && drain.processEpoch != slot.ProcessEpoch() {
 		r.closeSlotDrainLocked(drain)
 		delete(r.drainingSlots, slot.SlotID())
+	}
+	if prior := r.slots[slot.SlotID()]; prior != nil && prior.ProcessEpoch() != slot.ProcessEpoch() {
+		r.removeWorkerRequestsLocked(slot.SlotID(), prior.ProcessEpoch())
 	}
 	r.slots[slot.SlotID()] = slot
 	r.mu.Unlock()
@@ -254,6 +263,7 @@ func (r *ACPRouter) RemoveSlot(ctx context.Context, slotID string, processEpoch 
 		r.closeSlotDrainLocked(drain)
 		delete(r.drainingSlots, slotID)
 	}
+	r.removeWorkerRequestsLocked(slotID, processEpoch)
 	waiterPrefix := slotID + "|"
 	if processEpoch != "" {
 		waiterPrefix += processEpoch + "|"
@@ -444,23 +454,11 @@ func (r *ACPRouter) HandleSlotFrame(ctx context.Context, slotID string, processE
 	} else {
 		ctx = r.outputTurnContext(ctx, nativeSessionID, slotID, processEpoch)
 	}
-	if len(bytes.TrimSpace(msg.ID)) > 0 {
-		if nativeSessionID != "" {
-			key := workerRequestKey(nativeSessionID, msg.ID)
-			r.mu.Lock()
-			pending := pendingWorkerRequest{
-				requestID: append(json.RawMessage(nil), msg.ID...),
-				slotID:    slotID, processEpoch: processEpoch, nativeSessionID: nativeSessionID,
-			}
-			if isRuntimeApprovalMethod(msg.Method) {
-				if turn, active := r.projector.ActiveTurn(nativeSessionID); active && turn.SlotID == slotID && turn.ProcessEpoch == processEpoch {
-					pending.turnID = turn.TurnID
-					pending.runtimeApproval = true
-					r.projector.WaitForApproval(nativeSessionID, turn.TurnID, msg.ID)
-				}
-			}
-			r.pendingWorkerReqs[key] = pending
-			r.mu.Unlock()
+	if len(bytes.TrimSpace(msg.ID)) > 0 && nativeSessionID != "" {
+		var err error
+		payload, err = r.registerWorkerRequest(nativeSessionID, slotID, processEpoch, msg, payload)
+		if err != nil {
+			return err
 		}
 	}
 	err := r.output.EmitManagerFrame(ctx, nativeSessionID, append([]byte(nil), payload...))
@@ -574,7 +572,7 @@ func (r *ACPRouter) handleSessionOperation(ctx context.Context, nativeSessionID 
 
 func (r *ACPRouter) cancelPendingPermissions(ctx context.Context, nativeSessionID string, slot ACPRouterSlot) error {
 	r.mu.Lock()
-	var requests []pendingWorkerRequest
+	var requests []*pendingWorkerRequest
 	for _, pending := range r.pendingWorkerReqs {
 		if pending.runtimeApproval && pending.nativeSessionID == nativeSessionID &&
 			pending.slotID == slot.SlotID() && pending.processEpoch == slot.ProcessEpoch() {
@@ -591,47 +589,18 @@ func (r *ACPRouter) cancelPendingPermissions(ctx context.Context, nativeSessionI
 		if err != nil {
 			return err
 		}
-		if err := r.handleManagerResponse(ctx, nativeSessionID, response, payload); err != nil {
+		// The synthetic cancellation belongs to this exact worker request.
+		// A queued follow-up can already own the session's displayed turn.
+		if err := r.handleManagerResponse(withACPTurnID(ctx, pending.turnID), nativeSessionID, response, payload); err != nil {
 			var routerErr ACPRouterError
-			if errors.As(err, &routerErr) && routerErr.Code == "worker_request_missing" {
+			var closed *undeliverableApproval
+			if errors.As(err, &closed) || (errors.As(err, &routerErr) && routerErr.Code == "worker_request_missing") {
 				continue
 			}
 			return err
 		}
 	}
 	return nil
-}
-
-func (r *ACPRouter) handleManagerResponse(ctx context.Context, nativeSessionID string, msg acpRPCMessage, payload []byte) error {
-	if nativeSessionID == "" {
-		return ACPRouterError{Code: "session_id_required", Message: "manager response requires native session context"}
-	}
-	key := workerRequestKey(nativeSessionID, msg.ID)
-	r.mu.Lock()
-	source, ok := r.pendingWorkerReqs[key]
-	if turnID := acpTurnID(ctx); ok && turnID != "" && source.turnID != "" && turnID != source.turnID {
-		r.mu.Unlock()
-		return ACPRouterError{Code: "turn_mismatch", Message: "permission response belongs to another turn"}
-	}
-	if ok {
-		delete(r.pendingWorkerReqs, key)
-	}
-	slot := r.slots[source.slotID]
-	live := slot != nil && slot.ProcessEpoch() == source.processEpoch && slot.Ready()
-	r.mu.Unlock()
-	if !ok {
-		return ACPRouterError{Code: "worker_request_missing", Message: "no pending worker request for response"}
-	}
-	if !live {
-		r.notifySlotDrain(source.slotID)
-		return ACPRouterError{Code: "worker_request_source_stale", Message: "worker request source is no longer live"}
-	}
-	err := slot.Send(ctx, append([]byte(nil), payload...))
-	if err == nil && source.runtimeApproval {
-		r.projector.ResolveApproval(source.nativeSessionID, source.turnID)
-	}
-	r.notifySlotDrain(source.slotID)
-	return err
 }
 
 func (r *ACPRouter) handleSessionNewResponse(ctx context.Context, slotID string, processEpoch string, msg acpRPCMessage, payload []byte) (string, error) {

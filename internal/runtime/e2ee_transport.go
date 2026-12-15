@@ -516,7 +516,7 @@ func (b *e2eeTransportBridge) trackCommand(payload []byte, session e2eeSessionCo
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.bySession[session.sessionID] = session
-	if key := rpcIDKey(msg.ID); key != "" {
+	if key := rpcIDKey(msg.ID); msg.Method != "" && key != "" {
 		b.pending[key] = session
 	}
 }
