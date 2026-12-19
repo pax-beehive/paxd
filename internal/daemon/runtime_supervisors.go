@@ -104,10 +104,15 @@ func (s *runtimeSupervisors) Configure(store *daemonstore.Store, service control
 		_ = sqlDB.Close()
 		return fmt.Errorf("open reliable transport journal: %w", err)
 	}
+	replayStore, err := newApprovalReplayStore(sqlDB, mqStore)
+	if err != nil {
+		_ = sqlDB.Close()
+		return fmt.Errorf("inspect historical approval replies: %w", err)
+	}
 	s.transportDB = sqlDB
 	s.transportPruner = mqStore
 	transportStore := reliablemq.NewProducerWriteBehindStore(
-		mqStore,
+		replayStore,
 		reliablemq.WithProducerWriteBehindRequireBatchStore(),
 		reliablemq.WithProducerWriteBehindFlushFailureHandler(func(err error, stats reliablemq.ProducerWriteBehindStats) {
 			log.Printf(

@@ -60,8 +60,26 @@ original payload together with these locally assigned fields.
   outcome remains unknown. Worker stdin offers no execution receipt.
 
 This behavior applies to newly issued scoped IDs. Legacy uncorrelated
-responses still surface errors. Existing inconsistent histories require
-separate review. The change does not migrate any journal rows or cursors.
+responses still surface errors during live delivery.
+
+### Legacy replies on daemon startup
+
+Before starting workers, the daemon identifies old ACP permission replies
+that belong to a previous worker. A new process could reuse a numeric request
+ID, so forwarding an old grant could authorize a different request.
+
+The daemon excludes a reply from replay only if it was already marked
+`received` with the exact missing-worker error
+(`worker_request_missing: no pending worker request for response`) at startup.
+The sequence must be strictly below the applied cursor, and the applied
+cursor must be at or below the receipt cursor. The payload must be a numeric-ID
+JSON-RPC approval for `allow` or `allow-once` with matching agent metadata and
+both session IDs and a turn ID.
+
+The daemon logs each excluded queue and sequence. It checks the payload
+again during replay and leaves the original rows and cursors intact. Other
+conflicts still stop recovery. The standalone ACP forwarder retains its
+original checks.
 
 ## Regression coverage
 
