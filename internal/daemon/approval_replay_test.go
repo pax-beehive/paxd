@@ -16,6 +16,7 @@ import (
 const (
 	replayQueue     = "agent_test:connection"
 	missingWorker   = "worker_request_missing: no pending worker request for response"
+	allowReply      = `{"id":10,"result":{"outcome":{"outcome":"selected","optionId":"allow"}},"jsonrpc":"2.0"}`
 	permissionReply = `{"jsonrpc":"2.0","id":12,"result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}`
 )
 
@@ -44,13 +45,14 @@ func receiveReplayFrame(t *testing.T, journal *sqlstore.Store, seq int64, payloa
 func TestApprovalReplayGivenColdStartThenPreserveOrphansAndDrainEveryPage(t *testing.T) {
 	db, journal := openReplayJournal(t)
 	ctx := t.Context()
-	for seq := int64(1); seq <= 3; seq++ {
-		key := receiveReplayFrame(t, journal, seq, permissionReply)
+	for i, reply := range []string{allowReply, permissionReply, permissionReply} {
+		key := receiveReplayFrame(t, journal, int64(i+1), reply)
 		require.NoError(t, journal.RecordDispatchFailure(ctx, key, missingWorker))
 	}
 	require.NoError(t, journal.MarkApplied(ctx, receiveReplayFrame(t, journal, 4, `{"method":"session/prompt"}`)))
 	before, err := journal.ListInboundReplay(ctx, replayQueue, reliablemq.StreamACP, 10)
 	require.NoError(t, err)
+	require.Len(t, before, 3)
 	beforeState, err := journal.LoadQueueState(ctx, replayQueue, reliablemq.StreamACP)
 	require.NoError(t, err)
 	store, err := newApprovalReplayStore(db, journal)
@@ -87,6 +89,7 @@ func TestApprovalReplayGivenAnotherConflictThenStopBeforeDispatch(t *testing.T) 
 		{"request", `{"id":7,"method":"session/prompt","params":{}}`, missingWorker, ""},
 		{"request with result", `{"jsonrpc":"2.0","id":12,"method":"session/prompt","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`, missingWorker, ""},
 		{"invalid id", `{"jsonrpc":"2.0","id":null,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`, missingWorker, ""},
+		{"scoped id", `{"jsonrpc":"2.0","id":"paxd.approval.0123456789abcdef0123456789abcdef","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`, missingWorker, ""},
 		{"missing selection", `{"jsonrpc":"2.0","id":12,"result":{"outcome":{"outcome":"selected"}}}`, missingWorker, ""},
 		{"different failure", permissionReply, "worker_request_source_stale", ""},
 		{"missing correlation", permissionReply, missingWorker, "UPDATE transport_journal SET metadata_json='{}' WHERE seq=2"},
@@ -111,6 +114,27 @@ func TestApprovalReplayGivenAnotherConflictThenStopBeforeDispatch(t *testing.T) 
 			require.ErrorIs(t, engine.ReplayInbound(ctx, replayQueue, reliablemq.StreamACP, 1), reliablemq.ErrInboundHistoryInconsistent)
 		})
 	}
+}
+
+func TestApprovalReplayGivenChangedReplyThenKeepItVisible(t *testing.T) {
+	db, journal := openReplayJournal(t)
+	ctx := t.Context()
+	key := receiveReplayFrame(t, journal, 1, permissionReply)
+	require.NoError(t, journal.RecordDispatchFailure(ctx, key, missingWorker))
+	require.NoError(t, journal.MarkApplied(ctx, receiveReplayFrame(t, journal, 2, `{"method":"session/prompt"}`)))
+	store, err := newApprovalReplayStore(db, journal)
+	require.NoError(t, err)
+	frames, err := store.ListInboundReplay(ctx, replayQueue, reliablemq.StreamACP, 0)
+	require.NoError(t, err)
+	require.Empty(t, frames)
+
+	_, err = db.Exec("UPDATE transport_journal SET payload_json=? WHERE seq=1", allowReply)
+	require.NoError(t, err)
+	frames, err = store.ListInboundReplay(ctx, replayQueue, reliablemq.StreamACP, 0)
+	require.NoError(t, err)
+	require.Len(t, frames, 1)
+	assert.Equal(t, key, frames[0].Key)
+	assert.JSONEq(t, allowReply, string(frames[0].Payload))
 }
 
 func TestApprovalReplayGivenLiveFailureThenRetainStrictRecovery(t *testing.T) {
